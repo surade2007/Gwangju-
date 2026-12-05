@@ -15,6 +15,7 @@
 | `/test/kakao-place?q=광주송정역` | 카카오 장소검색 (좌표) |
 | `/test/kakao-route` | 카카오 대중교통 경로 (광주송정역 → 화정남초) |
 | `/test/bus-stops?q=화정남초` | 광주 BIS 정류장 ID 찾기 |
+| `/test/bis-probe` (또는 `?base=주소`) | 광주 BIS 접속 진단 |
 | `/test/bus-arrive?id=정류장ID` | 광주 BIS 실시간 도착정보 |
 | `/test/train?no=열차번호&date=YYYYMMDD` | 코레일 열차운행정보 (기본: 어제) |
 | `/test/train?op=plan` | 코레일 열차운행계획 (기본: 오늘) |

@@ -13,8 +13,13 @@
 const CONFIG = {
   // 한국철도공사_열차운행정보 (공공데이터포털)
   KORAIL_BASE: "https://apis.data.go.kr/B551457/run/v2",
-  // 광주 BIS (광주광역시 버스정보)
-  BIS_BASE: "http://api.gwangju.go.kr/json",
+  // 광주 BIS (광주광역시 버스정보) - 접속 후보 주소 (위에서부터 시도)
+  BIS_BASES: [
+    "http://api.gwangju.go.kr/json",
+    "https://api.gwangju.go.kr/json",
+  ],
+  // ?base= 로 다른 주소를 시험할 때 허용하는 서버
+  BIS_ALLOWED_HOSTS: ["api.gwangju.go.kr", "apis.data.go.kr"],
   // 카카오
   KAKAO_LOCAL: "https://dapi.kakao.com/v2/local/search/keyword.json",
   KAKAO_TRANSIT: "https://dapi.kakao.com/v2/routing/publictraffic",
@@ -46,6 +51,8 @@ export default {
           return json(await testBusStops(env, p));
         case "/test/bus-arrive":
           return json(await testBusArrive(env, p));
+        case "/test/bis-probe":
+          return json(await testBisProbe(env, p));
         default:
           return json({ 오류: "없는 주소입니다. 맨 앞 주소(/)로 가서 메뉴를 확인하세요." }, 404);
       }
@@ -132,10 +139,11 @@ async function testKakaoRoute(env, p) {
 async function testBusStops(env, p) {
   needKey(env, "DATA_GO_KR_KEY");
   const q = p.get("q") || CONFIG.BUS_STOP_KEYWORD;
-  const r = await bisCall(env, "stationInfo", {});
+  const r = await bisCall(env, "stationInfo", {}, bisBases(p), 25000);
   const rows = findRows(r.body).filter(o => Object.values(o).some(v => typeof v === "string" && v.includes(q)));
   return {
     확인결과: rows.length ? `✅ '${q}' 정류장 ${rows.length}곳 찾음 → BUSSTOP_ID를 메모하세요` : "❌ 못 찾음 (아래 응답 확인)",
+    사용한_주소: r.base,
     사용한_키이름: r.keyName,
     HTTP상태: r.status,
     찾은정류장: rows,
@@ -149,13 +157,36 @@ async function testBusArrive(env, p) {
   needKey(env, "DATA_GO_KR_KEY");
   const id = p.get("id");
   if (!id) return { 확인결과: "❌ 주소 끝에 ?id=정류장번호 를 붙여주세요 (bus-stops 테스트에서 확인)" };
-  const r = await bisCall(env, "arriveInfo", { BUSSTOP_ID: id });
+  const r = await bisCall(env, "arriveInfo", { BUSSTOP_ID: id }, bisBases(p));
   return {
     확인결과: r.ok && !looksLikeError(r.body) ? "✅ 도착정보 응답 받음" : "❌ 실패 (아래 응답 확인)",
     정류장ID: id,
     사용한_키이름: r.keyName,
     HTTP상태: r.status,
     응답: r.body,
+  };
+}
+
+// ---- 테스트 6: 광주 BIS 접속 진단 -----------------------------------
+//  /test/bis-probe            (후보 주소마다 가벼운 요청을 보내 결과 비교)
+//  /test/bis-probe?base=주소   (공공데이터포털에 적힌 주소를 직접 시험)
+async function testBisProbe(env, p) {
+  needKey(env, "DATA_GO_KR_KEY");
+  const results = [];
+  for (const base of bisBases(p)) {
+    for (const keyName of ["ServiceKey", "serviceKey"]) {
+      const t0 = Date.now();
+      const r = await call(`${base}/arriveInfo?${keyName}=${dataKey(env)}&BUSSTOP_ID=1`, {}, 8000);
+      results.push({
+        주소: base, 키이름: keyName, HTTP상태: r.status, 걸린시간_ms: Date.now() - t0,
+        응답_앞부분: preview(r.body).slice(0, 300),
+      });
+    }
+  }
+  const ok = results.some(x => x.HTTP상태 === 200);
+  return {
+    확인결과: ok ? "✅ 연결되는 주소가 있음 (HTTP상태 200인 줄 확인)" : "❌ 모든 주소 연결 실패",
+    결과: results,
   };
 }
 
@@ -170,15 +201,29 @@ function dataKey(env) {
   return k.includes("%") ? k : encodeURIComponent(k);
 }
 
-// 광주 BIS: 키 이름이 ServiceKey / serviceKey 중 어느 쪽인지 몰라 둘 다 시도
-async function bisCall(env, op, params) {
+// ?base= 가 있으면 그 주소만(허용된 서버일 때), 없으면 기본 후보 주소들
+function bisBases(p) {
+  const b = p && p.get("base");
+  if (!b) return CONFIG.BIS_BASES;
+  let u;
+  try { u = new URL(b); } catch { throw new Error("base 주소 형식이 잘못됐습니다."); }
+  if (!CONFIG.BIS_ALLOWED_HOSTS.includes(u.hostname)) throw new Error("허용되지 않은 서버입니다: " + u.hostname);
+  return [b.replace(/\/+$/, "")];
+}
+
+// 광주 BIS: 주소 후보 x 키 이름(ServiceKey / serviceKey)을 차례로 시도
+async function bisCall(env, op, params, bases = CONFIG.BIS_BASES, timeoutMs = 10000) {
   const qs = new URLSearchParams(params).toString();
   let last;
-  for (const keyName of ["ServiceKey", "serviceKey"]) {
-    const target = `${CONFIG.BIS_BASE}/${op}?${keyName}=${dataKey(env)}${qs ? "&" + qs : ""}`;
-    last = await call(target);
-    last.keyName = keyName;
-    if (last.ok && !looksLikeError(last.body)) return last;
+  for (const base of bases) {
+    for (const keyName of ["ServiceKey", "serviceKey"]) {
+      const target = `${base}/${op}?${keyName}=${dataKey(env)}${qs ? "&" + qs : ""}`;
+      last = await call(target, {}, timeoutMs);
+      last.keyName = keyName;
+      last.base = base;
+      if (last.ok && !looksLikeError(last.body)) return last;
+      if (last.status === 0) break; // 연결 자체가 안 되면 다음 주소로
+    }
   }
   return last;
 }
@@ -192,9 +237,9 @@ function kakaoGet(env, target) {
   return call(target, { headers: { Authorization: `KakaoAK ${env.KAKAO_REST_KEY.trim()}` } });
 }
 
-async function call(target, init = {}) {
+async function call(target, init = {}, timeoutMs = 10000) {
   try {
-    const res = await fetch(target, { ...init, signal: AbortSignal.timeout(10000) });
+    const res = await fetch(target, { ...init, signal: AbortSignal.timeout(timeoutMs) });
     const text = await res.text();
     let body;
     try { body = JSON.parse(text); } catch { body = text.length > 3000 ? text.slice(0, 3000) + " …(생략)" : text; }
@@ -262,6 +307,7 @@ function menuPage(origin) {
     ["/test/kakao-place?q=화정남초등학교", "2. 카카오 장소검색 (화정남초)"],
     ["/test/kakao-route", "3. 카카오 대중교통 경로 (송정역→화정남초)"],
     ["/test/bus-stops?q=화정남초", "4. 광주버스 정류장 찾기 (화정남초)"],
+    ["/test/bis-probe", "4-1. 광주버스 접속 진단"],
     ["/test/bus-arrive?id=여기에정류장번호", "5. 광주버스 도착정보 (주소 끝 번호 바꾸기)"],
     ["/test/train", "6. 열차 운행정보 (어제, 전체)"],
     ["/test/train?op=plan", "7. 열차 운행계획 (오늘, 전체)"],
